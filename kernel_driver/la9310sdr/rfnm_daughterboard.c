@@ -1033,43 +1033,82 @@ void rfnm_dgb_unreg(struct rfnm_dgb *dgb_dt)
 }
 EXPORT_SYMBOL(rfnm_dgb_unreg);
 
+#define RFNM_DCS_OFFSET   0x1040000
+#define RFNM_GPOUT_OFFSET 0x1000580
+
 static __init int rfnm_daughterboard_init(void)
 {
+	struct pci_dev *pdev;
 	struct resource mem_res;
-	int ret;
+	resource_size_t bar0;
+	int ret = -ENODEV;
 
-	printk(KERN_DEBUG "init rfnm_daughterboard\n");
-
-	void __iomem *gpio_iomem;
-
-	gpio_iomem = ioremap(0x00800070, SZ_4K);
-	m7_dgb = (void *) gpio_iomem;
-
-	gpio_iomem = ioremap(RFNM_LA_DCS_PHY_ADDR, SZ_16K);
-	dcs_vmem = (void *) gpio_iomem;
-
-	gpio_iomem = ioremap(RFNM_LA_GPOUT_PHY_ADDR, SZ_16K);
-	gpout_vmem = (void *) gpio_iomem;
-
-	// on boot, enable iq-swap on rx-2/primary (maps to 4)
-	gpout_vmem[GP_OUT_4] |= 0x1 << 27;
-
-	ret = la9310_read_dtb_node_mem_region("bootconfig", &mem_res);
-	if (ret != RFNM_DTB_NODE_NOT_FOUND) {
-		bootcfg = memremap(mem_res.start, SZ_4M, MEMREMAP_WB);
-	} else {
-		printk(KERN_DEBUG "RFNM: func %s Node name %s not found..\n", __func__, "bootconfig");
-		return ret;
+	pdev = pci_get_device(PCI_VENDOR_ID_FREESCALE, PCI_DEVICE_ID_LA9310, NULL);
+	if (!pdev)
+		pdev = pci_get_device(PCI_VENDOR_ID_FREESCALE,
+				      PCI_DEVICE_ID_LA9310_DISABLE_CIP, NULL);
+	if (!pdev) {
+		pr_err("sdr_daughterboard: LA9310 PCIe device not found; load la9310shiva.ko first\n");
+		return -ENODEV;
 	}
 
-	memset(&rfnm_rx_adc_s[0], 0, 4);
+	/* Serialize the readiness check and initial MMIO with PCI probe/remove. */
+	device_lock(&pdev->dev);
+	bar0 = pci_resource_start(pdev, 0);
+	if (!pci_is_enabled(pdev) || !bar0 || !pdev->driver ||
+	    !pci_get_drvdata(pdev) ||
+	    pci_get_drvdata(pdev) != get_la9310_dev_byname(la9310_dev_name) ||
+	    !(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
+	    pci_resource_len(pdev, 0) < RFNM_DCS_OFFSET + SZ_16K ||
+	    !pci_device_is_present(pdev)) {
+		pr_err("sdr_daughterboard: LA9310 PCIe device not ready/enabled; load la9310shiva.ko first\n");
+		goto out;
+	}
+
+	ret = la9310_read_dtb_node_mem_region("bootconfig", &mem_res);
+	if (ret)
+		goto out;
+	ret = -ENOMEM;
+	m7_dgb = ioremap(0x00800070, SZ_4K);
+	if (!m7_dgb)
+		goto out;
+	dcs_vmem = ioremap(bar0 + RFNM_DCS_OFFSET, SZ_16K);
+	if (!dcs_vmem)
+		goto unmap_m7;
+	gpout_vmem = ioremap(bar0 + RFNM_GPOUT_OFFSET, SZ_16K);
+	if (!gpout_vmem)
+		goto unmap_dcs;
+	bootcfg = memremap(mem_res.start, SZ_4M, MEMREMAP_WB);
+	if (!bootcfg)
+		goto unmap_gpout;
+
+	/* Enable IQ swap on RX-2/primary (maps to 4). */
+	writel(readl(&gpout_vmem[GP_OUT_4]) | BIT(27), &gpout_vmem[GP_OUT_4]);
+	memset(rfnm_rx_adc_s, 0, sizeof(rfnm_rx_adc_s));
 	rfnm_tx_dac_s = 0;
-	return 0;
+	ret = 0;
+	goto out;
+
+unmap_gpout:
+	iounmap(gpout_vmem);
+unmap_dcs:
+	iounmap(dcs_vmem);
+unmap_m7:
+	iounmap(m7_dgb);
+out:
+	device_unlock(&pdev->dev);
+	pci_dev_put(pdev);
+	return ret;
 }
 
 static __exit void rfnm_daughterboard_exit(void)
 {
+	cancel_work_sync(&rfnm_tx_chlist_work);
+	cancel_work_sync(&rfnm_rx_chlist_work);
 	memunmap(bootcfg);
+	iounmap(gpout_vmem);
+	iounmap(dcs_vmem);
+	iounmap(m7_dgb);
 }
 
 MODULE_PARM_DESC(device, "RFNM Daughterboard Driver");

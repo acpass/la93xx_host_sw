@@ -290,25 +290,34 @@ EXPORT_SYMBOL(rfnm_la9310_stream);
 
 static __init int rfnm_lalib_init(void)
 {
-	rfdev = (struct rfdevice *)kzalloc(sizeof(struct rfdevice), GFP_KERNEL);
+	rfdev = kzalloc(sizeof(*rfdev), GFP_KERNEL);
+	if (!rfdev)
+		return -ENOMEM;
 
-	void *rfic_p = NULL;
-	void __iomem *hif_p = ioremap(HIF_START, HIF_SIZE);
-	rfdev->hif_p = hif_p;
-	rfic_p = &(((struct la9310_hif *)hif_p)->rf_hif);
-    rfdev->rfic_p = rfic_p;
+	rfdev->hif_p = ioremap(HIF_START, HIF_SIZE);
+	if (!rfdev->hif_p)
+		goto free_rfdev;
+	rfdev->rfic_p = &((struct la9310_hif *)rfdev->hif_p)->rf_hif;
 
-    void __iomem *ccsr_p = ioremap(CCSR_START, CCSR_SIZE);
-    rfdev->ccsr_p = ccsr_p;
+	rfdev->ccsr_p = ioremap(CCSR_START, CCSR_SIZE);
+	if (!rfdev->ccsr_p)
+		goto unmap_hif;
 
 	rfnm_last_stream_cmd = 0;
-	
-
 	return 0;
+
+unmap_hif:
+	iounmap(rfdev->hif_p);
+free_rfdev:
+	kfree(rfdev);
+	return -ENOMEM;
 }
 
 static __exit void rfnm_lalib_exit(void)
 {
+	iounmap(rfdev->ccsr_p);
+	iounmap(rfdev->hif_p);
+	kfree(rfdev);
 }
 
 

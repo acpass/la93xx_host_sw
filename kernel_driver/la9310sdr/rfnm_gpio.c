@@ -121,23 +121,21 @@ EXPORT_SYMBOL(rfnm_gpio_output);
 
 static __init int rfnm_gpio_init(void)
 {
-	void __iomem *gpio_iomem;
+	static const phys_addr_t bank_addr[] = {
+		0x30200000, 0x30210000, 0x30220000, 0x30230000, 0x30240000,
+		RFNM_LA_BAR0_PHY_ADDR + 0x2300000,
+	};
+	int i;
 
-	// imx
-	gpio_iomem = ioremap(0x30200000, SZ_4K);
-	gpio[1] = (volatile unsigned int *) gpio_iomem;
-	gpio_iomem = ioremap(0x30210000, SZ_4K);
-	gpio[2] = (volatile unsigned int *) gpio_iomem;
-	gpio_iomem = ioremap(0x30220000, SZ_4K);
-	gpio[3] = (volatile unsigned int *) gpio_iomem;
-	gpio_iomem = ioremap(0x30230000, SZ_4K);
-	gpio[4] = (volatile unsigned int *) gpio_iomem;
-	gpio_iomem = ioremap(0x30240000, SZ_4K);
-	gpio[5] = (volatile unsigned int *) gpio_iomem;
-
-	// la9310
-	gpio_iomem = ioremap((RFNM_LA_BAR0_PHY_ADDR + 0x2300000), SZ_4K);
-	gpio[6] = (volatile unsigned int *) gpio_iomem;
+	/* Bank numbers in the board pin maps start at one. */
+	for (i = 0; i < ARRAY_SIZE(bank_addr); i++) {
+		gpio[i + 1] = ioremap(bank_addr[i], SZ_4K);
+		if (!gpio[i + 1]) {
+			while (i > 0)
+				iounmap(gpio[i--]);
+			return -ENOMEM;
+		}
+	}
 
 #if 0
 	int list[] = {
@@ -156,7 +154,6 @@ static __init int rfnm_gpio_init(void)
 			RFNM_DGB_GPIO2_3,
 			RFNM_DGB_GPIO2_2};
 
-	int i;
 	for(i = 0; i < 14; i++) {		
 		rfnm_gpio_output(0, list[i]);
 		rfnm_gpio_output(1, list[i]);
@@ -170,6 +167,10 @@ static __init int rfnm_gpio_init(void)
 
 static __exit void rfnm_gpio_exit(void)
 {
+	int bank;
+
+	for (bank = 1; bank < ARRAY_SIZE(gpio); bank++)
+		iounmap(gpio[bank]);
 }
 
 

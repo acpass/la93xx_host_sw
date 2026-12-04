@@ -419,6 +419,7 @@ static int la9310_alloc_dma_buf(struct device* dev,
     {
         dev_err(dev, "dma_map_single error @ va:%p pa:%llX for %s\n", buf_info->vaddr, virt_to_phys(buf_info->vaddr), buf_name);
         kfree(buf_info->vaddr);
+        memset(buf_info, 0, sizeof(*buf_info));
         return status;
     }
     buf_info->host_phys_addr = virt_to_phys(buf_info->vaddr);
@@ -432,75 +433,69 @@ static int la9310_alloc_dma_buf(struct device* dev,
     return 0;
 }
 
-static int la9310_free_dma_buf(
-    struct device* dev, const char* buf_name, struct la9310_mem_region_info* buf_info, enum dma_data_direction dma_dir)
+static void la9310_free_dma_buf(struct device *dev, const char *name,
+		struct la9310_mem_region_info *buf, enum dma_data_direction dir)
 {
-    dev_info(dev,
-        "Unmap and free %s size: %lu, va:0x%px pa:0x%llx bus:0x%llx\n",
-        buf_name,
-        buf_info->size,
-        buf_info->vaddr,
-        virt_to_phys(buf_info->vaddr),
-        buf_info->phys_addr);
-    if (buf_info->phys_addr)
-        dma_unmap_single(dev, buf_info->phys_addr, buf_info->size, dma_dir);
-    if (buf_info->vaddr)
-        kfree(buf_info->vaddr);
+	if (!buf->vaddr)
+		return;
 
-    dev_info(dev, "Unmapped and freed %s\n", buf_name);
+	dma_unmap_single(dev, buf->phys_addr, buf->size, dir);
+	kfree(buf->vaddr);
+	memset(buf, 0, sizeof(*buf));
+	dev_dbg(dev, "Freed %s\n", name);
+}
 
-    return 0;
+static void la9310_release_dma_buffers(struct la9310_dev *la9310_dev)
+{
+	struct la9310_dma_info *dma_info = &la9310_dev->dma_info;
+
+	pci_clear_master(la9310_dev->pdev);
+	if (!pci_wait_for_pending_transaction(la9310_dev->pdev))
+		dev_warn(la9310_dev->dev, "PCIe transactions still pending at teardown\n");
+
+	la9310_free_dma_buf(la9310_dev->dev, "IQ Flood Buffer",
+			    &dma_info->iqflood_buf, DMA_BIDIRECTIONAL);
+	la9310_free_dma_buf(la9310_dev->dev, "Scratch buffer",
+			    &dma_info->host_buf, DMA_BIDIRECTIONAL);
+	iq_mem_addr = iq_mem_host_addr = 0;
+	iq_mem_size = 0;
+	scratch_buf_phys_addr = scratch_buf_host_phys_addr = 0;
+	scratch_buf_size = 0;
 }
 
 static int
 la9310_scratch_dma_buf(struct la9310_dev *la9310_dev)
 {
 	struct la9310_dma_info *dma_info = &la9310_dev->dma_info;
-	struct la9310_mem_region_info *host_region;
-	int rc = 0;
+	struct la9310_mem_region_info *host_region = &dma_info->host_buf;
+	int rc;
 
-	host_region = &dma_info->host_buf;
-	scratch_buf_size = LA9310_DMA_BUF_SIZE;
+	if (modem_rf_data_size < 0 ||
+	    modem_rf_data_size > SZ_32M - (LA9310_DMA_BUF_SIZE - LA9310_SHARE_RF_SIZE)) {
+		dev_err(la9310_dev->dev, "RF buffer size %d outside scratch allocation limits\n",
+			modem_rf_data_size);
+		return -EINVAL;
+	}
+	scratch_buf_size = LA9310_DMA_BUF_SIZE +
+		max(0, modem_rf_data_size - LA9310_SHARE_RF_SIZE);
+	rc = la9310_alloc_dma_buf(la9310_dev->dev, "Scratch buffer",
+				  host_region, scratch_buf_size, DMA_BIDIRECTIONAL);
+	if (rc)
+		return rc;
 
-        rc = la9310_alloc_dma_buf(la9310_dev->dev, "Scratch buffer", host_region, scratch_buf_size, DMA_BIDIRECTIONAL);
-        if (rc)
-                return rc;
-
-        scratch_buf_phys_addr=host_region->phys_addr;
-        scratch_buf_host_phys_addr=host_region->host_phys_addr;
-
-	dev_info(la9310_dev->dev, "Virtual address after ioremap=%px\n",
-		 host_region->vaddr);
-
-        if ((!host_region->vaddr) || (scratch_buf_size < LA9310_DMA_BUF_SIZE))
-        {
-                dev_err(la9310_dev->dev, "ERR: ioremap DDR Address Failed\n");
-                if (scratch_buf_size < LA9310_DMA_BUF_SIZE)
-                        dev_err(la9310_dev->dev,
-                        "Scratch buffer to small (%i), expected >= %i\n",
-                        scratch_buf_size,
-                        LA9310_DMA_BUF_SIZE);
-                return -ENOMEM;
-        }
-
-	memset_io(host_region->vaddr, 0, scratch_buf_size);
+	scratch_buf_phys_addr = host_region->phys_addr;
+	scratch_buf_host_phys_addr = host_region->host_phys_addr;
 	dma_info->dma_region_used = 0;
 
 	rc = la9310_scratch_outbound_create(la9310_dev);
 	if (rc) {
-		dev_err(la9310_dev->dev,
-			"scratch buf outbound window creation failed\n");
-		goto out;
+		dev_err(la9310_dev->dev, "scratch buf outbound window creation failed\n");
+		la9310_release_dma_buffers(la9310_dev);
+		return rc;
 	}
 
 	la9310_init_subdrv_dma_buf(la9310_dev);
-
 	return 0;
-out:
-	iounmap(host_region->vaddr);
-        la9310_free_dma_buf(la9310_dev->dev, "Scratch buffer", host_region, DMA_BIDIRECTIONAL);
- 
-	return rc;
 }
 
 static int
@@ -794,13 +789,12 @@ la9310_base_probe(struct la9310_dev *la9310_dev)
 	u32    pci_abserr;
 	struct la9310_mem_region_info *ccsr_region;
 	u64 start_time, end_time, diff;
-        struct la9310_mem_region_info iqflood_region;
+	struct la9310_dma_info *dma_info = &la9310_dev->dma_info;
 
 	start_time = get_jiffies_64();
 
 	la9310_dev->stats_control = LA9310_STATS_DEFAULT_ENABLE_MASK;
 
-	init_stage = LA9310_SCRATCH_DMA_INIT_STAGE;
 	rc = la9310_scratch_dma_buf(la9310_dev);
 	if (rc) {
 		dev_err(la9310_dev->dev,
@@ -808,18 +802,17 @@ la9310_base_probe(struct la9310_dev *la9310_dev)
 		goto out;
 	}
 
-        init_stage = LA9310_IQFLOOD_DMA_INIT_STAGE;
-        iq_mem_size = 32 * 1024 * 1024;
-        rc = la9310_alloc_dma_buf(
-            la9310_dev->dev, "IQ Flood Buffer", &iqflood_region, iq_mem_size, DMA_BIDIRECTIONAL);
-        if (rc) {
-                dev_err(la9310_dev->dev,
-                                "Failed to init IQFLOOD DMA buf for outbound, err %d\n", rc);
-                goto out;
-        }
-
-        iq_mem_addr = iqflood_region.phys_addr;
-        iq_mem_host_addr = iqflood_region.host_phys_addr;
+	init_stage = LA9310_SCRATCH_DMA_INIT_STAGE;
+	iq_mem_size = SZ_32M;
+	rc = la9310_alloc_dma_buf(la9310_dev->dev, "IQ Flood Buffer",
+				  &dma_info->iqflood_buf, iq_mem_size, DMA_BIDIRECTIONAL);
+	if (rc) {
+		dev_err(la9310_dev->dev, "Failed to init IQ flood DMA buffer, err %d\n", rc);
+		goto out;
+	}
+	init_stage = LA9310_IQFLOOD_DMA_INIT_STAGE;
+	iq_mem_addr = dma_info->iqflood_buf.phys_addr;
+	iq_mem_host_addr = dma_info->iqflood_buf.host_phys_addr;
 
 	la9310_create_rfnm_iqflood_outbound(la9310_dev);
 
@@ -854,6 +847,8 @@ la9310_base_probe(struct la9310_dev *la9310_dev)
 		goto out;
 	}
 
+	init_stage = LA9310_IRQ_INIT_STAGE;
+
 	/*scrach register handshake request irq */
 	init_completion(&ScratchRegisterHandshake);
 	rc = request_irq(la9310_get_msi_irq
@@ -861,8 +856,10 @@ la9310_base_probe(struct la9310_dev *la9310_dev)
 			host_handshake_handler, 0,
 			"Host Handshake interrupt", la9310_dev);
 
-#endif
+	if (rc)
+		goto out;
 	init_stage = LA9310_HANDSHAKE_INIT_STAGE;
+#endif
 	dev_info(la9310_dev->dev, "%s: Initiating Reset handshake\n",
 			la9310_dev->name);
 	rc = la9310_do_reset_handshake(la9310_dev);
@@ -877,13 +874,13 @@ la9310_base_probe(struct la9310_dev *la9310_dev)
 	if (rc)
 		goto out;
 
-	init_stage = LA9310_IRQ_INIT_STAGE;
 #ifdef LA9310_RESET_HANDSHAKE_POLLING_ENABLE
 	rc = la9310_request_irq(la9310_dev, &la9310_dev->hif->irq_evt_regs);
 	if (rc) {
 		pr_err("%s: probe irq req failed, err %d\n", __func__, rc);
 		goto out;
 	}
+	init_stage = LA9310_IRQ_INIT_STAGE;
 #endif
 	/* WDOG request_irq */
 	wdog_msi_irq = la9310_get_msi_irq(la9310_dev, MSI_IRQ_WDOG);
@@ -935,6 +932,8 @@ la9310_base_probe(struct la9310_dev *la9310_dev)
 	}
 	la9310_init_ep_pcie_allocator(la9310_dev);
 	rc = la9310_modinfo_init(la9310_dev);
+	if (rc)
+		goto out;
 
 	end_time = get_jiffies_64();
 	diff = (u64) (end_time - start_time);
@@ -944,43 +943,27 @@ la9310_base_probe(struct la9310_dev *la9310_dev)
 	return rc;
 
 out:
-    la9310_modinfo_exit(la9310_dev);
-
-    switch (init_stage) {
-        case LA9310_SUBDRV_PROBE_STAGE:
-                la9310_base_cleanup_subdrv(la9310_dev, i);
-#ifdef  LA9310_RESET_HANDSHAKE_POLLING_ENABLE
-                free_irq(la9310_get_msi_irq(la9310_dev, MSI_IRQ_MUX),
-                         la9310_dev);
-#endif
-                __attribute__((__fallthrough__));
-                /*Fallthrough */
-        case LA9310_IRQ_INIT_STAGE:
-                la9310_clean_request_irq(la9310_dev,
-                                         &la9310_dev->hif->irq_evt_regs);
-                __attribute__((__fallthrough__));
-                /*Fallthrough */
-        case LA9310_HANDSHAKE_INIT_STAGE:
+	switch (init_stage) {
+	case LA9310_SUBDRV_PROBE_STAGE:
+		la9310_base_cleanup_subdrv(la9310_dev, i - 1);
+		fallthrough;
 #ifndef LA9310_RESET_HANDSHAKE_POLLING_ENABLE
-                free_irq(la9310_get_msi_irq
-                         (la9310_dev, MSI_IRQ_HOST_HANDSHAKE), la9310_dev);
-                free_irq(la9310_get_msi_irq(la9310_dev, MSI_IRQ_MUX),
-                         la9310_dev);
+	case LA9310_HANDSHAKE_INIT_STAGE:
+		free_irq(la9310_get_msi_irq(la9310_dev, MSI_IRQ_HOST_HANDSHAKE),
+			 la9310_dev);
+		fallthrough;
 #endif
-                __attribute__((__fallthrough__));
-                /*Fallthrough */
-        case LA9310_SYSFS_INIT_STAGE:
-                la9310_remove_sysfs(la9310_dev);
-                __attribute__((__fallthrough__));
-                /*Fallthrough */
-        case LA9310_IQFLOOD_DMA_INIT_STAGE:
-                la9310_free_dma_buf(
-                    la9310_dev->dev, "IQ Flood Buffer", &iqflood_region, DMA_BIDIRECTIONAL);
-                __attribute__((__fallthrough__));
-                /*Fallthrough */
-        case LA9310_SCRATCH_DMA_INIT_STAGE:
-                iounmap(&la9310_dev->dma_info.host_buf.vaddr);
-        }
+	case LA9310_IRQ_INIT_STAGE:
+		free_irq(la9310_get_msi_irq(la9310_dev, MSI_IRQ_MUX), la9310_dev);
+		la9310_clean_request_irq(la9310_dev, &la9310_dev->hif->irq_evt_regs);
+		fallthrough;
+	case LA9310_SYSFS_INIT_STAGE:
+		la9310_remove_sysfs(la9310_dev);
+		fallthrough;
+	case LA9310_IQFLOOD_DMA_INIT_STAGE:
+	case LA9310_SCRATCH_DMA_INIT_STAGE:
+		la9310_release_dma_buffers(la9310_dev);
+	}
 
 	return rc;
 
@@ -989,30 +972,20 @@ out:
 int
 la9310_base_remove(struct la9310_dev *la9310_dev)
 {
-	struct la9310_dma_info *dma_info = &la9310_dev->dma_info;
-	struct la9310_mem_region_info *host_region;
-
 	dev_info(la9310_dev->dev, "%s: Removing LA9310 dev\n",
 		la9310_dev->name);
-	host_region = &dma_info->host_buf;
-	iounmap(host_region->vaddr);
-	host_region->vaddr = NULL;
 
 	la9310_modinfo_exit(la9310_dev);
+	la9310_remove_sysfs(la9310_dev);
 	la9310_subdrv_remove(la9310_dev);
 
-	la9310_clean_request_irq(la9310_dev, &la9310_dev->hif->irq_evt_regs);
 	free_irq(la9310_get_msi_irq(la9310_dev, MSI_IRQ_MUX), la9310_dev);
+	la9310_clean_request_irq(la9310_dev, &la9310_dev->hif->irq_evt_regs);
 #ifndef LA9310_RESET_HANDSHAKE_POLLING_ENABLE
 	free_irq(la9310_get_msi_irq(la9310_dev, MSI_IRQ_HOST_HANDSHAKE),
 		la9310_dev);
 #endif
-	dev_info(la9310_dev->dev, "%s: Removing sub-drivers\n",
-		la9310_dev->name);
-
-	pci_disable_msi(la9310_dev->pdev);
-
-	la9310_remove_sysfs(la9310_dev);
+	la9310_release_dma_buffers(la9310_dev);
 
 	return 0;
 }

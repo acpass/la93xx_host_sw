@@ -28,7 +28,11 @@ static int la9310_init_irq_mux(struct irq_evt_regs *irq_evt_regs,
 	irq_mux->irq_evt_en_reg = irq_mux->irq_evt_cfg_reg + IRQ_EVT_EN_OFFSET;
 	irq_mux->irq_evt_sts_reg = irq_mux->irq_evt_en_reg + num_irq_words;
 	irq_mux->irq_evt_clr_reg = irq_mux->irq_evt_sts_reg + num_irq_words;
-	irq_mux->irq_base = irq_alloc_descs(-1, 0, irq_mux->num_irq, 0);
+	/*
+	 * A NULL owner lets internal VSPA requests use these virqs without
+	 * pinning THIS_MODULE. External consumers hold symbol dependencies.
+	 */
+	irq_mux->irq_base = __irq_alloc_descs(-1, 0, irq_mux->num_irq, 0, NULL, NULL);
 
 	return irq_mux->irq_base;
 }
@@ -155,7 +159,7 @@ static int la9310_init_irq_stats(struct la9310_dev *la9310_dev,
 
 	stats_ops.la9310_show_stats = la9310_show_irq_mux_stats;
 	stats_ops.la9310_reset_stats = la9310_reset_irq_mux_stats;
-	stats_ops.stats_args = (void *)&la9310_dev->la9310_irq_priv->irq_stats;
+	stats_ops.stats_args = &irq_mux->irq_stats;
 	return la9310_host_add_stats(la9310_dev, &stats_ops);
 }
 
@@ -176,7 +180,6 @@ static int la9310_probe_irq_mux(struct la9310_dev *la9310_dev,
 		ret = -ENOMEM;
 		goto err1;
 	}
-	la9310_dev->la9310_irq_priv = irq_mux;
 	irq_mux->num_irq = num_irq;
 	irq_mux->irq_base = la9310_init_irq_mux(irq_evt_regs, irq_mux);
 	if (irq_mux->irq_base < 0) {
@@ -186,12 +189,10 @@ static int la9310_probe_irq_mux(struct la9310_dev *la9310_dev,
 		ret = irq_mux->irq_base;
 		goto err2;
 	}
-	create_virq_bit_map(la9310_dev, la9310_dev->la9310_irq_priv);
+	create_virq_bit_map(la9310_dev, irq_mux);
 	la9310_set_irq_chip(irq_mux);
-	ret = la9310_init_irq_stats(la9310_dev, irq_mux);
-	if (ret < 0)
-		goto err2;
-	return ret;
+	la9310_dev->la9310_irq_priv = irq_mux;
+	return 0;
 err2:
 	kfree(irq_mux->virq_map);
 err1:
@@ -270,7 +271,7 @@ static irqreturn_t la9310_irq_handler(int irq, void *dev)
 int la9310_request_irq(struct la9310_dev *la9310_dev,
 			struct irq_evt_regs *irq_evt_regs)
 {
-	int err = 0;
+	int err, irq;
 	u32 num_irq = (la9310_mem_r(&irq_evt_regs->irq_evt_cfg) & NIRQ_MASK) >> 8;
     dev_info(la9310_dev->dev,"num_irq %d",num_irq);
 
@@ -281,36 +282,37 @@ int la9310_request_irq(struct la9310_dev *la9310_dev,
 		return -EINVAL;
 	}
 	err = la9310_probe_irq_mux(la9310_dev, irq_evt_regs);
-	if (!err) {
-		err = request_irq(la9310_get_msi_irq(la9310_dev, MSI_IRQ_MUX),
-					la9310_irq_handler, 0, la9310_dev->name,
-					(void *)la9310_dev);
-		if (!err) {
-			dev_info(la9310_dev->dev, "irq mux %d allocated successfully\n",
-				la9310_get_msi_irq(la9310_dev, MSI_IRQ_MUX));
-		} else {
-			irq_free_descs(la9310_dev->la9310_irq_priv->irq_base,
-				num_irq);
-			kfree(la9310_dev->la9310_irq_priv);
-			la9310_dev->la9310_irq_priv = NULL;
-		}
-	}
+	if (err)
+		return err;
 
+	irq = la9310_get_msi_irq(la9310_dev, MSI_IRQ_MUX);
+	err = request_irq(irq, la9310_irq_handler, 0, la9310_dev->name, la9310_dev);
+	if (err)
+		goto clean_mux;
+
+	err = la9310_init_irq_stats(la9310_dev, la9310_dev->la9310_irq_priv);
+	if (err) {
+		free_irq(irq, la9310_dev);
+		goto clean_mux;
+	}
+	dev_info(la9310_dev->dev, "irq mux %d allocated successfully\n", irq);
+	return 0;
+
+clean_mux:
+	la9310_clean_request_irq(la9310_dev, irq_evt_regs);
 	return err;
 }
 
 int la9310_clean_request_irq(struct la9310_dev *la9310_dev,
 			struct irq_evt_regs *irq_evt_regs)
 {
-	u32 num_irq = (la9310_mem_r(&irq_evt_regs->irq_evt_cfg) & NIRQ_MASK) >>
-									    8;
+	struct la9310_irq_mux_pram *irq_mux = la9310_dev->la9310_irq_priv;
 
-	if (la9310_dev->la9310_irq_priv) {
-		if (num_irq && la9310_dev->la9310_irq_priv->irq_base)
-			irq_free_descs(la9310_dev->la9310_irq_priv->irq_base,
-					num_irq);
-		kfree(la9310_dev->la9310_irq_priv->virq_map);
-		kfree(la9310_dev->la9310_irq_priv);
+	if (irq_mux) {
+		irq_free_descs(irq_mux->irq_base, irq_mux->num_irq);
+		kfree(irq_mux->virq_map);
+		kfree(irq_mux);
+		la9310_dev->la9310_irq_priv = NULL;
 	}
 	return 0;
 }

@@ -65,10 +65,10 @@ extern struct la9310_global g_la9310_global[];
 
 enum la9310_init_stage {
 	LA9310_SCRATCH_DMA_INIT_STAGE = 1,
-        LA9310_IQFLOOD_DMA_INIT_STAGE,
+	LA9310_IQFLOOD_DMA_INIT_STAGE,
 	LA9310_SYSFS_INIT_STAGE,
-	LA9310_HANDSHAKE_INIT_STAGE,
 	LA9310_IRQ_INIT_STAGE,
+	LA9310_HANDSHAKE_INIT_STAGE,
 	LA9310_SUBDRV_PROBE_STAGE
 };
 
@@ -227,6 +227,7 @@ struct la9310_ccsr_dcr {
  */
 struct la9310_dma_info {
 	struct la9310_mem_region_info host_buf;
+	struct la9310_mem_region_info iqflood_buf;
 	phys_addr_t ep_pcie_addr;
 	struct la9310_mem_region_info ep_bufs[LA9310_DMA_REGIONS];
 	uint32_t dma_region_used;
@@ -259,6 +260,7 @@ struct la9310_dma_info {
 				LA9310_DBUG_LOG_SIZE + \
 				LA9310_IQ_SAMPLES_SIZE + \
 				LA9310_NLM_OPS_SIZE + \
+				LA9310_STD_FW_SIZE + LA9310_SHARE_RF_SIZE + \
 				LA9310_DMA_SEPARATOR_TOTAL_SIZE + \
 				LA9310_DMA_ALIGNMENT)
 #define LA9310_V2H_PCI_ADDR_BASE	  0xA4000000 //0xA0500000

@@ -951,6 +951,7 @@ vspa_probe(struct la9310_dev *la9310_dev, int vspa_irq_count,
 	struct vspa_hardware *hw;
 	struct la9310_mem_region_info *vspa_dma_region;
 	int err = 0;
+	bool irq_requested = false;
 	size_t dma_size;
 	u32 __iomem *dma_vaddr;
 	uint32_t param0, param1, param2;
@@ -1039,6 +1040,10 @@ vspa_probe(struct la9310_dev *la9310_dev, int vspa_irq_count,
 	vspa_reg_write(vspadev->regs + CONTROL_REG_OFFSET, val);
 
 	if (sdr_board) {
+		if (!vspa_irq_count || !vspa_virq_map) {
+			err = -ENXIO;
+			goto err_out;
+		}
 		err = request_irq(vspa_virq_map->virq, vspa_irq_handler,
 				0, "vspa_handler", vspadev);
 		if (err < 0) {
@@ -1048,6 +1053,7 @@ vspa_probe(struct la9310_dev *la9310_dev, int vspa_irq_count,
 		}
 
 		vspadev->vspa_irq_no = vspa_virq_map->virq;
+		irq_requested = true;
 	}
 	/* Make sure all interrupts are disabled */
 	vspa_reg_write(vspadev->regs + IRQEN_REG_OFFSET, 0);
@@ -1111,6 +1117,10 @@ vspa_probe(struct la9310_dev *la9310_dev, int vspa_irq_count,
 	return 0;
 
 err_out:
+	if (irq_requested)
+		free_irq(vspadev->vspa_irq_no, vspadev);
+	la9310_dev->vspa_priv = NULL;
+	kfree(vspadev);
 	return err;
 }
 
@@ -1127,6 +1137,7 @@ vspa_remove(struct la9310_dev *la9310_dev)
 	if (sdr_board)
 		free_irq(vspadev->vspa_irq_no, vspadev);
 
+	la9310_dev->vspa_priv = NULL;
 	kfree(vspadev);
 out_remove:
 	return 0;

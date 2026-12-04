@@ -592,6 +592,7 @@ static const struct pci_device_id la9310_pcidev_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_FREESCALE, PCI_DEVICE_ID_LA9310) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_FREESCALE, PCI_DEVICE_ID_LA9310_DISABLE_CIP)
 	 },
+	{ 0, }
 };
 
 static struct pci_driver la9310_pcidev_driver = {
