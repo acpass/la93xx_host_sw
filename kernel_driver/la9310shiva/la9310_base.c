@@ -19,6 +19,7 @@
 
 #include <la9310_host_if.h>
 #include "la9310_base.h"
+#include "la9310_vlink.h"
 #include "la9310_vspa.h"
 #include "la9310_wdog.h"
 #include "la9310_v2h_if.h"
@@ -90,6 +91,8 @@ la9310_map_mem_regions(struct la9310_dev *la9310_dev)
 	int i, rc = 0, size;
 
 	for (i = 0; i < LA9310_MEM_REGION_BAR_END; i++) {
+		if (la9310_vlink_is_enabled() && i == LA9310_MEM_REGION_TCML)
+			continue;
 		mem_region = &la9310_dev->mem_regions[i];
 		phys_addr = mem_region->phys_addr;
 		size = mem_region->size;
@@ -791,6 +794,10 @@ la9310_base_probe(struct la9310_dev *la9310_dev)
 	u64 start_time, end_time, diff;
 	struct la9310_dma_info *dma_info = &la9310_dev->dma_info;
 
+#ifdef LA9310_PCIE_VLINK
+	if (la9310_vlink_is_enabled())
+		return la9310_vlink_probe(la9310_dev);
+#endif
 	start_time = get_jiffies_64();
 
 	la9310_dev->stats_control = LA9310_STATS_DEFAULT_ENABLE_MASK;
@@ -972,6 +979,12 @@ out:
 int
 la9310_base_remove(struct la9310_dev *la9310_dev)
 {
+#ifdef LA9310_PCIE_VLINK
+	if (la9310_vlink_is_enabled()) {
+		la9310_vlink_remove(la9310_dev);
+		return 0;
+	}
+#endif
 	dev_info(la9310_dev->dev, "%s: Removing LA9310 dev\n",
 		la9310_dev->name);
 
