@@ -70,9 +70,21 @@ typedef unsigned int __poll_t;
 
 #define module_param(name, type, perm)
 #define MODULE_PARM_DESC(name, desc)
-struct attribute { int dummy; };
-struct device_attribute { struct attribute attr; };
-#define DEVICE_ATTR_RO(name) struct device_attribute dev_attr_##name = { { 0 } }
+typedef size_t resource_size_t;
+struct cdev { int unused; };
+struct list_head { struct list_head *next, *prev; };
+struct completion { int unused; };
+#define le16_to_cpu(v) le16toh(v)
+#define le32_to_cpu(v) le32toh(v)
+#define ALIGN(v, a) (((v) + (a) - 1) & ~((a) - 1))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+struct attribute { const char *name; unsigned int mode; };
+struct device;
+struct device_attribute {
+    struct attribute attr;
+    ssize_t (*show)(struct device *, struct device_attribute *, char *);
+};
+#define DEVICE_ATTR_RO(name) struct device_attribute dev_attr_##name = { { #name, 0444 }, name##_show }
 #define ATTRIBUTE_GROUPS(name) static const struct attribute ** const name##_groups[] = { (const struct attribute **)name##_attrs, NULL }
 #define dev_err(dev, fmt, ...) ((void)(dev))
 #define dev_info(dev, fmt, ...) ((void)(dev))
@@ -187,10 +199,17 @@ static inline void usleep_range(unsigned long lo, unsigned long hi) { (void)hi; 
 static inline u8 ioread8(const volatile void __iomem *p) { return *(const volatile u8 *)p; }
 static inline u32 ioread32(const volatile void __iomem *p) { return *(const volatile u32 *)p; }
 static inline void iowrite8(u8 v, volatile void __iomem *p) { *(volatile u8 *)p = v; }
-static inline void iowrite32(u32 v, volatile void __iomem *p) { *(volatile u32 *)p = v; }
+void iowrite32(u32 v, volatile void __iomem *p);
 
+static inline void *kcalloc(size_t n, size_t sz, int gfp) { (void)gfp; return calloc(n, sz); }
 static inline void *kzalloc(size_t sz, int gfp) { (void)gfp; return calloc(1, sz); }
 static inline void *kmalloc(size_t sz, int gfp) { (void)gfp; return malloc(sz); }
+static inline void *kmemdup(const void *src, size_t sz, int gfp) {
+    void *copy = kmalloc(sz, gfp);
+    if (copy)
+        memcpy(copy, src, sz);
+    return copy;
+}
 static inline void kfree(const void *p) { free((void *)p); }
 static inline size_t strscpy(char *dst, const char *src, size_t sz) {
     size_t n = strlen(src);
@@ -261,23 +280,23 @@ static inline struct pci_host_bridge *pci_find_host_bridge(struct pci_bus *b) { 
 static inline int pci_domain_nr(struct pci_bus *b) { (void)b; return 0; }
 static inline void pci_lock_rescan_remove(void) {}
 static inline void pci_unlock_rescan_remove(void) {}
-static inline struct pci_dev *pci_get_domain_bus_and_slot(int d, unsigned int b, unsigned int df) { (void)d; (void)b; (void)df; return NULL; }
-static inline void pci_stop_and_remove_bus_device(struct pci_dev *p) { (void)p; }
-static inline unsigned int pci_rescan_bus(struct pci_bus *b) { (void)b; return 0; }
-static inline unsigned long pci_resource_len(struct pci_dev *p, int bar) { (void)p; (void)bar; return 0; }
-static inline int pci_enable_device_mem(struct pci_dev *p) { (void)p; return -ENODEV; }
+struct pci_dev *pci_get_domain_bus_and_slot(int d, unsigned int b, unsigned int df);
+void pci_stop_and_remove_bus_device(struct pci_dev *p);
+unsigned int pci_rescan_bus(struct pci_bus *b);
+unsigned long pci_resource_len(struct pci_dev *p, int bar);
+static inline int pci_enable_device_mem(struct pci_dev *p) { (void)p; return 0; }
 static inline void pci_disable_device(struct pci_dev *p) { (void)p; }
-static inline void __iomem *pci_iomap(struct pci_dev *p, int bar, unsigned long max) { (void)p; (void)bar; (void)max; return NULL; }
+void __iomem *pci_iomap(struct pci_dev *p, int bar, unsigned long max);
 static inline void pci_iounmap(struct pci_dev *p, void __iomem *addr) { (void)p; (void)addr; }
-static inline bool of_device_is_compatible(const struct device_node *n, const char *c) { (void)n; (void)c; return false; }
-static inline int of_get_named_gpio(struct device_node *n, const char *p, int i) { (void)n; (void)p; (void)i; return -1; }
+static inline bool of_device_is_compatible(const struct device_node *n, const char *c) { return n && !strcmp(c, "fsl,imx8mp-pcie"); }
+static inline int of_get_named_gpio(struct device_node *n, const char *p, int i) { (void)p; (void)i; return n ? 0 : -1; }
 static inline bool gpio_is_valid(int g) { return g >= 0; }
-static inline void *dma_alloc_coherent(struct device *d, size_t sz, dma_addr_t *h, int gfp) { (void)d; (void)gfp; *h = 0x1000; return calloc(1, sz); }
-static inline void dma_free_coherent(struct device *d, size_t sz, void *p, dma_addr_t h) { (void)d; (void)sz; (void)h; free(p); }
+void *dma_alloc_coherent(struct device *d, size_t sz, dma_addr_t *h, int gfp);
+void dma_free_coherent(struct device *d, size_t sz, void *p, dma_addr_t h);
 static inline bool try_module_get(void *m) { (void)m; return true; }
 static inline void module_put(void *m) { (void)m; }
-static inline int request_firmware_direct(const struct firmware **fw, const char *name, struct device *d) { (void)fw; (void)name; (void)d; return -ENOENT; }
-static inline void release_firmware(const struct firmware *fw) { (void)fw; }
+int request_firmware_direct(const struct firmware **fw, const char *name, struct device *d);
+void release_firmware(const struct firmware *fw);
 static inline void lock_system_sleep(void) {}
 static inline void unlock_system_sleep(void) {}
 static inline bool capable(int cap) { (void)cap; return true; }
@@ -288,6 +307,6 @@ static inline long compat_ptr_ioctl(struct file *f, unsigned int c, unsigned lon
 static inline void poll_wait(struct file *f, wait_queue_head_t *q, poll_table *p) { (void)f; (void)q; (void)p; }
 static inline int misc_register(struct miscdevice *m) { (void)m; return 0; }
 static inline void misc_deregister(struct miscdevice *m) { (void)m; }
-#define sysfs_emit(buf, fmt, ...) snprintf((buf), 64, (fmt), __VA_ARGS__)
+#define sysfs_emit(buf, fmt, ...) snprintf((buf), 4096, (fmt), __VA_ARGS__)
 
 #endif
