@@ -1,5 +1,6 @@
 #ifndef __LA9310_BASE_H__
 #define __LA9310_BASE_H__
+#define _PCI_UTILITIES_H
 
 #include "kshim_all.h"
 
