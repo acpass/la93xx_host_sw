@@ -39,6 +39,9 @@ GIT_VERSION :=\"$(shell git describe --abbrev=0 --tags)\"
 # Config Tweak handles
 DEBUG ?= 1
 BOOTROM_USE_EDMA ?= 1
+LA9310_PCIE_VLINK ?= 0
+BSP_PROTO_INC ?= ${PWD}/../../bsp/protocol/include
+export LA9310_PCIE_VLINK BSP_PROTO_INC
 IMX_SDR ?= 0
 IMX_SEEVE ?= 0
 NLM ?= 0

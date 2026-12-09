@@ -19,6 +19,7 @@
 #include "la9310_pci.h"
 #include "la9310_vspa.h"
 #include "la9310_base.h"
+#include "la9310_vlink.h"
 #include "la9310_wdog_ioctl.h"
 #include <linux/of_gpio.h>
 #include <linux/gpio.h>
@@ -471,6 +472,15 @@ static struct la9310_dev *la9310_pci_priv_init(struct pci_dev *pdev)
 			 (u64)la9310_dev->mem_regions[i].size);
 	}
 
+	/* Strict probe owns its BAR mappings and publishes only the two misc
+	 * interfaces. Legacy subdriver lookups must never see a partial HIF.
+	 */
+	if (la9310_vlink_is_enabled()) {
+		la9310_dev_set_interrupt_capability(la9310_dev, PCI_INT_MODE_NONE);
+		INIT_LIST_HEAD(&la9310_dev->list);
+		return la9310_dev;
+	}
+
 	rc = la9310_map_mem_regions(la9310_dev);
 	if (rc) {
 		dev_err(la9310_dev->dev, "Failed to map mem regions, err %d\n",
@@ -509,7 +519,15 @@ static int la9310_pcidev_probe(struct pci_dev *pdev,
 {
 	int rc = 0;
 	struct la9310_dev *la9310_dev = NULL;
+	bool verify_reset = false;
 
+#ifdef LA9310_PCIE_VLINK
+	if (la9310_vlink_is_enabled()) {
+		rc = la9310_vlink_prepare_probe(pdev, &verify_reset);
+		if (rc)
+			return rc;
+	}
+#endif
 	rc = pci_enable_device(pdev);
 	if (rc) {
 		dev_err(&pdev->dev, "failed to enable\n");
@@ -522,7 +540,11 @@ static int la9310_pcidev_probe(struct pci_dev *pdev,
 		goto err2;
 	}
 
-	pci_set_master(pdev);
+	/* The strict loader enables mastering only after isolating ROM scratch. */
+	if (!la9310_vlink_is_enabled())
+		pci_set_master(pdev);
+	else if (!verify_reset)
+		pci_clear_master(pdev);
 
 	rc = dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
 	if (rc) {
@@ -557,6 +579,10 @@ static int la9310_pcidev_probe(struct pci_dev *pdev,
 	return rc;
 
 err5:
+	if (la9310_vlink_is_enabled()) {
+		g_la9310_global[la9310_dev->id].active = 0;
+		la9310_unmap_mem_regions(la9310_dev);
+	}
 	la9310_dev_reset_interrupt_capability(la9310_dev);
 
 err4:
@@ -580,6 +606,7 @@ static void la9310_pcidev_remove(struct pci_dev *pdev)
 	if (!la9310_dev)
 		return;
 
+	g_la9310_global[la9310_dev->id].active = 0;
 	la9310_base_remove(la9310_dev);
 	la9310_unmap_mem_regions(la9310_dev);
 	la9310_dev_reset_interrupt_capability(la9310_dev);
@@ -594,6 +621,29 @@ static const struct pci_device_id la9310_pcidev_ids[] = {
 	 },
 	{ 0, }
 };
+
+#ifdef LA9310_PCIE_VLINK
+static int la9310_pcidev_suspend(struct device *dev)
+{
+	return la9310_vlink_quiesce_and_invalidate(to_pci_dev(dev));
+}
+
+static int la9310_pcidev_resume(struct device *dev)
+{
+	return la9310_vlink_resume(to_pci_dev(dev));
+}
+
+static const struct dev_pm_ops la9310_vlink_pm_ops = {
+	.suspend = la9310_pcidev_suspend,
+	.resume = la9310_pcidev_resume,
+};
+
+static void la9310_pcidev_shutdown(struct pci_dev *pdev)
+{
+	if (la9310_vlink_quiesce_and_invalidate(pdev))
+		dev_err(&pdev->dev, "Cannot confirm DMA isolation at shutdown\n");
+}
+#endif
 
 static struct pci_driver la9310_pcidev_driver = {
 	.name		= "NXP-LA9310-Driver",
@@ -610,6 +660,22 @@ static int __init la9310_pcidev_init(void)
 	start_time = get_jiffies_64();
 	pr_info("NXP PCIe LA9310 Driver: Init.\n");
 
+#ifdef LA9310_PCIE_VLINK
+	err = la9310_vlink_configure();
+	if (err)
+		return err;
+	if (la9310_vlink_is_enabled()) {
+		la9310_pcidev_driver.driver.pm = &la9310_vlink_pm_ops;
+		la9310_pcidev_driver.shutdown = la9310_pcidev_shutdown;
+		err = la9310_vlink_mod_init();
+		if (err)
+			return err;
+		err = pci_register_driver(&la9310_pcidev_driver);
+		if (err)
+			la9310_vlink_mod_exit();
+		return err;
+	}
+#endif
 	if (!(strlen(vspa_fw_name))) {
 		pr_err("ERR %s: alt_vspa_fw_name empty", __func__);
 		err = -EINVAL;
@@ -673,6 +739,13 @@ out:
 
 static void __exit la9310_pcidev_exit(void)
 {
+#ifdef LA9310_PCIE_VLINK
+	if (la9310_vlink_is_enabled()) {
+		pci_unregister_driver(&la9310_pcidev_driver);
+		la9310_vlink_mod_exit();
+		return;
+	}
+#endif
 	la9310_remove_global_sysfs ();
 	pci_unregister_driver(&la9310_pcidev_driver);
 	la9310_subdrv_mod_exit();

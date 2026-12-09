@@ -25,3 +25,10 @@ obj-m := la9310shiva.o
 la9310shiva-objs := la9310_base.o  la9310_boot.o  la9310_pci.o la9310_sysfs.o la9310_irq_mux.o \
 		la9310_ipc.o la9310_main_vspa.o la9310_v2h.o la9310_wdog.o la9310_sync_timing_device.o \
 		la9310_modinfo.o la9310_tvd.o la9310_tti.o
+
+ifeq ($(LA9310_PCIE_VLINK), 1)
+ccflags-y += -DLA9310_PCIE_VLINK=1 -I$(BSP_PROTO_INC)
+# The shared link frame header includes ISO stdint.h under kernel -nostdinc.
+CFLAGS_la9310_vlink.o += -I$(src)/proto_compat
+la9310shiva-objs += la9310_vlink.o
+endif
